@@ -1,33 +1,51 @@
-// server.js
+// server.js (amélioré pour déploiement sur Render)
+
 const express = require('express');
-const bodyParser = require('body-parser');
+const helmet = require('helmet');
+const morgan = require('morgan');
 const axios = require('axios');
+const crypto = require('crypto');
+const rateLimit = require('express-rate-limit');
 
 const app = express();
-app.use(bodyParser.json());
+
+// Capture raw body for signature verification and parse JSON
+app.use(express.json({
+  verify: (req, res, buf) => {
+    req.rawBody = buf;
+  },
+  limit: '200kb'
+}));
+
+app.use(helmet());
+app.use(morgan('combined'));
 
 // CONFIG via env
-const VERIFY_TOKEN = process.env.VERIFY_TOKEN;
-const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN; // Bearer token (Graph API)
-const PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID; // numeric id from Meta
+const VERIFY_TOKEN = process.env.VERIFY_TOKEN || '';
+const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN || ''; // Bearer token (Graph API)
+const PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID || ''; // numeric id from Meta
 const OWNER_PHONE = process.env.OWNER_PHONE || ''; // e.g. 237696971336 (no +)
+const APP_SECRET = process.env.APP_SECRET || ''; // optional: for X-Hub-Signature-256 verification
 const PORT = process.env.PORT || 3000;
 
-// In-memory data structures (consider persisting on Redis for production)
-const connectedUsers = new Set(); // stores digits string, ex: "2376..."
-const pendingCodes = new Map(); // key: phone digits string, value: { code, expires }
+// Warnings if critical vars missing
+if (!VERIFY_TOKEN) console.warn('WARN: VERIFY_TOKEN is not set.');
+if (!WHATSAPP_TOKEN || !PHONE_NUMBER_ID) console.warn('WARN: WHATSAPP_TOKEN or WHATSAPP_PHONE_NUMBER_ID not set.');
 
-// Cleanup expired codes every minute
+const axiosInstance = axios.create({ timeout: 10000 });
+
+// In-memory structures (use Redis for production)
+const connectedUsers = new Set();
+const pendingCodes = new Map();
+
+// Cleanup expired codes
 setInterval(() => {
   const now = Date.now();
   for (const [phone, data] of pendingCodes.entries()) {
-    if (data.expires <= now) {
-      pendingCodes.delete(phone);
-    }
+    if (data.expires <= now) pendingCodes.delete(phone);
   }
 }, 60 * 1000);
 
-// Helpers
 function normalizeDigits(input) {
   if (!input) return null;
   const digits = String(input).replace(/\D/g, '');
@@ -35,15 +53,11 @@ function normalizeDigits(input) {
 }
 
 async function sendTextMessage(toDigits, text) {
+  if (!WHATSAPP_TOKEN || !PHONE_NUMBER_ID) throw new Error('WhatsApp credentials not configured');
   const url = `https://graph.facebook.com/v17.0/${PHONE_NUMBER_ID}/messages`;
-  const body = {
-    messaging_product: 'whatsapp',
-    to: toDigits,
-    type: 'text',
-    text: { body: text }
-  };
+  const body = { messaging_product: 'whatsapp', to: toDigits, type: 'text', text: { body: text } };
   const headers = { Authorization: `Bearer ${WHATSAPP_TOKEN}` };
-  const resp = await axios.post(url, body, { headers });
+  const resp = await axiosInstance.post(url, body, { headers });
   return resp.data;
 }
 
@@ -51,11 +65,43 @@ async function safeSendText(toDigits, text) {
   try {
     return await sendTextMessage(toDigits, text);
   } catch (e) {
-    console.warn(`Failed to send message to ${toDigits}:`, e?.response?.data || e.message || e);
+    const fb = e?.response?.data;
+    console.warn(`Failed to send message to ${toDigits}:`, fb || e.message || e);
+    return null;
   }
 }
 
-// Webhook verification endpoint (GET)
+async function sendWithRetry(toDigits, text, attempts = 2, delayMs = 1000) {
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await sendTextMessage(toDigits, text);
+    } catch (err) {
+      if (i === attempts - 1) throw err;
+      await new Promise(r => setTimeout(r, delayMs));
+    }
+  }
+}
+
+const webhookLimiter = rateLimit({
+  windowMs: 15 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+function verifySignature(req) {
+  if (!APP_SECRET) return true;
+  const signature = req.headers['x-hub-signature-256'];
+  if (!signature || !req.rawBody) return false;
+  const [algo, hash] = signature.split('=');
+  if (algo !== 'sha256') return false;
+  const hmac = crypto.createHmac('sha256', APP_SECRET);
+  hmac.update(req.rawBody);
+  const expected = hmac.digest('hex');
+  return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(hash, 'hex'));
+}
+
+// Webhook verification (GET)
 app.get('/webhook', (req, res) => {
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
@@ -72,12 +118,16 @@ app.get('/webhook', (req, res) => {
   res.sendStatus(400);
 });
 
-// Webhook receiving endpoint (POST)
-app.post('/webhook', async (req, res) => {
+// Webhook receiver (POST)
+app.post('/webhook', webhookLimiter, async (req, res) => {
   try {
+    if (APP_SECRET && !verifySignature(req)) {
+      console.warn('Invalid webhook signature');
+      return res.sendStatus(403);
+    }
+
     const data = req.body;
-    // quick ACK to Meta
-    res.sendStatus(200);
+    res.sendStatus(200); // quick ack to Meta
 
     if (!data.entry) return;
 
@@ -120,7 +170,7 @@ app.post('/webhook', async (req, res) => {
               const code = Math.random().toString(36).substring(2, 8).toUpperCase();
               pendingCodes.set(targetDigits, { code, expires: Date.now() + 10 * 60 * 1000 });
               await safeSendText(fromDigits, `Code généré pour ${targetDigits} : ${code} (10 min)`);
-              await safeSendText(targetDigits, `Ton code pour te connecter : ${code}`);
+              sendWithRetry(targetDigits, `Ton code pour te connecter : ${code}`).catch(() => {});
               continue;
             }
 
@@ -195,7 +245,8 @@ app.post('/webhook', async (req, res) => {
               continue;
             }
             if (lc.startsWith('@poll')) {
-              const question = textBody.substring(textBody.indexOf(' ') + 1).trim();
+              const idx = textBody.indexOf(' ');
+              const question = idx >= 0 ? textBody.substring(idx + 1).trim() : '';
               if (question) {
                 await safeSendText(fromDigits, `Sondage : ${question}\nRépondez avec 1 ou 2 !`);
               } else {
@@ -231,8 +282,23 @@ app.post('/webhook', async (req, res) => {
 });
 
 // healthcheck
-app.get('/', (req, res) => res.send('WhatsApp Cloud bot running'));
+app.get('/', (req, res) => res.json({ status: 'ok', uptime: process.uptime() }));
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server listening on port ${PORT}`);
 });
+
+// graceful shutdown
+function shutdown() {
+  console.log('Shutting down...');
+  server.close(() => {
+    console.log('Server closed.');
+    process.exit(0);
+  });
+  setTimeout(() => {
+    console.error('Forcing shutdown');
+    process.exit(1);
+  }, 10000);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
