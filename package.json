@@ -1,0 +1,20 @@
+{
+  "name": "zama-bot-whatsssapp",
+  "version": "1.0.0",
+  "description": "Bot WhatsApp zama",
+  "main": "Server.js",
+  "scripts": {
+    "start": "node Server.js",
+    "dev": "nodemon Server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "axios": "^1.4.0",
+    "express": "^4.18.2",
+    "helmet": "^6.0.0",
+    "morgan": "^1.10.0",
+    "express-rate-limit": "^6.7.0"
+  }
+}
